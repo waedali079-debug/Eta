@@ -1,0 +1,178 @@
+name: Eta Arabic Build (Full)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Sync latest upstream
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+
+      - name: Pull upstream main
+        run: |
+          git remote add upstream https://github.com/Mangi-11/Eta.git || true
+          git fetch upstream main
+          git checkout main
+          git merge upstream/main --ff-only || git merge upstream/main --no-edit
+          git push origin main || true
+
+      - name: Generate Arabic resources
+        shell: python
+        run: |
+          import sys, os, re, json, time, html, urllib.request, urllib.parse
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          values = Path("app/src/main/res/values")
+          ar = Path("app/src/main/res/values-ar"); ar.mkdir(exist_ok=True)
+          cache_path = Path("mt_cache.json")
+          cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+
+          FMT  = re.compile(r'%(?:\d+\$)?[-+ 0,(]*\d*(?:\.\d+)?[a-zA-Z]')
+          TMPL = re.compile(r'\{\{[^{}]*\}\}')
+          SKIP_PREFIX = ("speech_voice_qwen_","speech_voice_doubao_","speech_voice_gemini_",
+                         "speech_voice_mimo_","speech_voice_minimax_","speech_voice_deepseek_")
+          SKIP_EXACT = {"app_name","route_skills","speech_api_key"}
+
+          def protect(s):
+              toks = []
+              def sub(m):
+                  toks.append(m.group(0)); return f"[[{len(toks)-1}]]"
+              return FMT.sub(sub, TMPL.sub(sub, s)), toks
+
+          def restore(s, toks):
+              return re.sub(r'\[\[\s*(\d+)\s*\]\]',
+                  lambda m: toks[int(m.group(1))] if int(m.group(1)) < len(toks) else m.group(0), s)
+
+          def mt(text):
+              if text in cache: return cache[text]
+              url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+                  {"client":"gtx","sl":"auto","tl":"ar","dt":"t","q":text})
+              for attempt in range(8):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
+                      data = json.loads(urllib.request.urlopen(req, timeout=25).read())
+                      out = html.unescape("".join(seg[0] for seg in data[0] if seg and seg[0])).strip()
+                      cache[text] = out
+                      if len(cache) % 100 == 0: cache_path.write_text(json.dumps(cache, ensure_ascii=False))
+                      time.sleep(0.12)
+                      return out
+                  except Exception:
+                      time.sleep(min(2**attempt, 30))
+              raise RuntimeError("تعذّرت الترجمة: " + text[:40])
+
+          def esc(s):
+              s = s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+              return s.replace("'","\\'").replace('"','\\"')
+
+          def skip(name):
+              return name in SKIP_EXACT or name.startswith(SKIP_PREFIX)
+
+          done = 0
+          for src in sorted(values.glob("*.xml")):
+              try: root = ET.parse(src).getroot()
+              except Exception: continue
+              if root.tag != "resources": continue
+              out = ['<?xml version="1.0" encoding="utf-8"?>', "<resources>"]
+              for e in root.findall("string"):
+                  name = e.get("name")
+                  if e.get("translatable") == "false" or skip(name) or len(e) > 0: continue
+                  raw = "".join(e.itertext()); text = html.unescape(raw)
+                  if not text.strip() or not re.search(r'[A-Za-z\u4e00-\u9fff]', text): continue
+                  prot, toks = protect(text)
+                  val = restore(mt(prot), toks)
+                  if (sorted(FMT.findall(text)) != sorted(FMT.findall(val))
+                      or sorted(TMPL.findall(text)) != sorted(TMPL.findall(val))
+                      or "[[" in val or not val.strip()): continue
+                  out.append(f'    <string name="{name}">{esc(val)}</string>'); done += 1
+              for pl in root.findall("plurals"):
+                  name = pl.get("name")
+                  if skip(name): continue
+                  items = {it.get("quantity"): "".join(it.itertext()) for it in pl.findall("item")}
+                  if not items: continue
+                  o = items.get("other") or next(iter(items.values()))
+                  n = items.get("one", o)
+                  try: o, n = mt(o), mt(n)
+                  except Exception: continue
+                  out.append(f'    <plurals name="{name}">')
+                  for q, v in (("zero",o),("one",n),("two",o),("few",o),("many",o),("other",o)):
+                      out.append(f'        <item quantity="{q}">{esc(v)}</item>')
+                  out.append("    </plurals>"); done += 1
+              for arr in root.findall("string-array"):
+                  name = arr.get("name")
+                  if skip(name): continue
+                  out.append(f'    <string-array name="{name}">')
+                  for it in arr.findall("item"):
+                      try: v = mt("".join(it.itertext()))
+                      except Exception: v = "".join(it.itertext())
+                      out.append(f"        <item>{esc(v)}</item>")
+                  out.append("    </string-array>"); done += 1
+              out.append("</resources>")
+              text = "\n".join(out) + "\n"
+              try: ET.fromstring(text)
+              except Exception as ex:
+                  print(f"[WARN] invalid XML in {src.name}: {ex}")
+                  continue
+              (ar / src.name).write_text(text, encoding="utf-8")
+
+          cache_path.write_text(json.dumps(cache, ensure_ascii=False))
+          print(f"[OK] translated keys: {done}")
+
+      - name: Patch build files
+        run: |
+          # 1) localeFilters: add ar
+          sed -i 's|localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant")|localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant", "ar")|' app/build.gradle.kts
+          # 2) locales_config.xml: add ar
+          if ! grep -q 'android:name="ar"' app/src/main/res/xml/locales_config.xml; then
+            sed -i 's|</locale-config>|    <locale android:name="ar" />\n</locale-config>|' app/src/main/res/xml/locales_config.xml
+          fi
+          # 3) AndroidManifest.xml: add supportsRtl
+          if ! grep -q 'android:supportsRtl' app/src/main/AndroidManifest.xml; then
+            sed -i 's|android:name=".EtaApp"|android:name=".EtaApp"\n        android:supportsRtl="true"|' app/src/main/AndroidManifest.xml
+          fi
+
+      - name: Commit Arabic resources
+        run: |
+          git config user.name "Eta Arabic Builder"
+          git config user.email "builder@localhost"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "feat(i18n): full Arabic localization"
+            git push origin main
+          fi
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-provider: basic
+
+      - name: Install Android SDK 37.2
+        run: sdkmanager --channel=3 "platforms;android-37.2"
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon --no-configuration-cache :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Eta-Arabic-Debug
+          path: app/build/outputs/apk/debug/Eta-v*.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+          Commit message:   Add Arabic build workflow
