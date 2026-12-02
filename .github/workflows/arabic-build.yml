@@ -10,30 +10,42 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Sync latest upstream
+      - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
 
-      - name: Pull upstream main
+      - name: Configure git identity
+        run: |
+          git config user.name "Eta Arabic Builder"
+          git config user.email "builder@localhost"
+
+      - name: Sync upstream (optional, never fails build)
+        continue-on-error: true
         run: |
           git remote add upstream https://github.com/Mangi-11/Eta.git || true
-          git fetch upstream main
-          git checkout main
-          git merge upstream/main --ff-only || git merge upstream/main --no-edit
+          git fetch upstream main || true
+          git merge upstream/main --no-edit || true
           git push origin main || true
 
       - name: Generate Arabic resources
-        shell: python
         run: |
-          import sys, os, re, json, time, html, urllib.request, urllib.parse
+          python3 - <<'PY'
+          import re, json, time, html, urllib.request, urllib.parse
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
           values = Path("app/src/main/res/values")
           ar = Path("app/src/main/res/values-ar"); ar.mkdir(exist_ok=True)
-          cache_path = Path("mt_cache.json")
-          cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+
+          # Reuse previously committed translations to make re-runs fast.
+          prior = {}
+          for f in ar.glob("*.xml"):
+              try:
+                  for e in ET.parse(f).getroot().findall("string"):
+                      prior[e.get("name")] = "".join(e.itertext())
+              except Exception:
+                  pass
 
           FMT  = re.compile(r'%(?:\d+\$)?[-+ 0,(]*\d*(?:\.\d+)?[a-zA-Z]')
           TMPL = re.compile(r'\{\{[^{}]*\}\}')
@@ -42,127 +54,118 @@ jobs:
           SKIP_EXACT = {"app_name","route_skills","speech_api_key"}
 
           def protect(s):
-              toks = []
+              toks=[]
               def sub(m):
                   toks.append(m.group(0)); return f"[[{len(toks)-1}]]"
               return FMT.sub(sub, TMPL.sub(sub, s)), toks
 
-          def restore(s, toks):
+          def restore(s,toks):
               return re.sub(r'\[\[\s*(\d+)\s*\]\]',
-                  lambda m: toks[int(m.group(1))] if int(m.group(1)) < len(toks) else m.group(0), s)
+                  lambda m: toks[int(m.group(1))] if int(m.group(1))<len(toks) else m.group(0), s)
 
           def mt(text):
-              if text in cache: return cache[text]
-              url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+              url="https://translate.googleapis.com/translate_a/single?"+urllib.parse.urlencode(
                   {"client":"gtx","sl":"auto","tl":"ar","dt":"t","q":text})
-              for attempt in range(8):
+              for a in range(6):
                   try:
-                      req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
-                      data = json.loads(urllib.request.urlopen(req, timeout=25).read())
-                      out = html.unescape("".join(seg[0] for seg in data[0] if seg and seg[0])).strip()
-                      cache[text] = out
-                      if len(cache) % 100 == 0: cache_path.write_text(json.dumps(cache, ensure_ascii=False))
-                      time.sleep(0.12)
-                      return out
+                      req=urllib.request.Request(url,headers={"User-Agent":"Mozilla/5.0"})
+                      d=json.loads(urllib.request.urlopen(req,timeout=25).read())
+                      return html.unescape("".join(s[0] for s in d[0] if s and s[0])).strip()
                   except Exception:
-                      time.sleep(min(2**attempt, 30))
-              raise RuntimeError("تعذّرت الترجمة: " + text[:40])
+                      time.sleep(min(2**a,20))
+              return None
 
           def esc(s):
-              s = s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+              s=s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
               return s.replace("'","\\'").replace('"','\\"')
 
-          def skip(name):
-              return name in SKIP_EXACT or name.startswith(SKIP_PREFIX)
+          def skip(n): return n in SKIP_EXACT or n.startswith(SKIP_PREFIX)
 
-          done = 0
+          done=reused=failed=0
           for src in sorted(values.glob("*.xml")):
-              try: root = ET.parse(src).getroot()
+              try: root=ET.parse(src).getroot()
               except Exception: continue
-              if root.tag != "resources": continue
-              out = ['<?xml version="1.0" encoding="utf-8"?>', "<resources>"]
+              if root.tag!="resources": continue
+              out=['<?xml version="1.0" encoding="utf-8"?>',"<resources>"]
               for e in root.findall("string"):
-                  name = e.get("name")
-                  if e.get("translatable") == "false" or skip(name) or len(e) > 0: continue
-                  raw = "".join(e.itertext()); text = html.unescape(raw)
-                  if not text.strip() or not re.search(r'[A-Za-z\u4e00-\u9fff]', text): continue
-                  prot, toks = protect(text)
-                  val = restore(mt(prot), toks)
-                  if (sorted(FMT.findall(text)) != sorted(FMT.findall(val))
-                      or sorted(TMPL.findall(text)) != sorted(TMPL.findall(val))
-                      or "[[" in val or not val.strip()): continue
-                  out.append(f'    <string name="{name}">{esc(val)}</string>'); done += 1
+                  n=e.get("name")
+                  if e.get("translatable")=="false" or skip(n) or len(e)>0: continue
+                  if n in prior:
+                      out.append(f'    <string name="{n}">{esc(prior[n])}</string>'); reused+=1; continue
+                  text=html.unescape("".join(e.itertext()))
+                  if not text.strip() or not re.search(r'[A-Za-z一-鿿]',text): continue
+                  prot,toks=protect(text)
+                  r=mt(prot)
+                  if r is None: failed+=1; continue
+                  val=restore(r,toks)
+                  if (sorted(FMT.findall(text))!=sorted(FMT.findall(val))
+                      or sorted(TMPL.findall(text))!=sorted(TMPL.findall(val))
+                      or "[[" in val or not val.strip()):
+                      failed+=1; continue
+                  out.append(f'    <string name="{n}">{esc(val)}</string>'); done+=1
               for pl in root.findall("plurals"):
-                  name = pl.get("name")
-                  if skip(name): continue
-                  items = {it.get("quantity"): "".join(it.itertext()) for it in pl.findall("item")}
+                  n=pl.get("name")
+                  if skip(n): continue
+                  items={it.get("quantity"):"".join(it.itertext()) for it in pl.findall("item")}
                   if not items: continue
-                  o = items.get("other") or next(iter(items.values()))
-                  n = items.get("one", o)
-                  try: o, n = mt(o), mt(n)
-                  except Exception: continue
-                  out.append(f'    <plurals name="{name}">')
-                  for q, v in (("zero",o),("one",n),("two",o),("few",o),("many",o),("other",o)):
+                  o=items.get("other") or next(iter(items.values())); one=items.get("one",o)
+                  o2=mt(o) or o; n2=mt(one) or one
+                  out.append(f'    <plurals name="{n}">')
+                  for q,v in (("zero",o2),("one",n2),("two",o2),("few",o2),("many",o2),("other",o2)):
                       out.append(f'        <item quantity="{q}">{esc(v)}</item>')
-                  out.append("    </plurals>"); done += 1
+                  out.append("    </plurals>")
               for arr in root.findall("string-array"):
-                  name = arr.get("name")
-                  if skip(name): continue
-                  out.append(f'    <string-array name="{name}">')
+                  n=arr.get("name")
+                  if skip(n): continue
+                  out.append(f'    <string-array name="{n}">')
                   for it in arr.findall("item"):
-                      try: v = mt("".join(it.itertext()))
-                      except Exception: v = "".join(it.itertext())
+                      raw="".join(it.itertext()); v=mt(raw) or raw
                       out.append(f"        <item>{esc(v)}</item>")
-                  out.append("    </string-array>"); done += 1
+                  out.append("    </string-array>")
               out.append("</resources>")
-              text = "\n".join(out) + "\n"
-              try: ET.fromstring(text)
-              except Exception as ex:
-                  print(f"[WARN] invalid XML in {src.name}: {ex}")
-                  continue
-              (ar / src.name).write_text(text, encoding="utf-8")
+              txt="\n".join(out)+"\n"
+              try: ET.fromstring(txt)
+              except Exception: continue
+              (ar/src.name).write_text(txt,encoding="utf-8")
 
-          cache_path.write_text(json.dumps(cache, ensure_ascii=False))
-          print(f"[OK] translated keys: {done}")
+          print(f"[OK] new={done} reused={reused} failed={failed}")
+          if done+reused==0:
+              raise SystemExit("[ERROR] no translations produced (network blocked?)")
+          PY
 
       - name: Patch build files
         run: |
-          # 1) localeFilters: add ar
-          sed -i 's|localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant")|localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant", "ar")|' app/build.gradle.kts
-          # 2) locales_config.xml: add ar
-          if ! grep -q 'android:name="ar"' app/src/main/res/xml/locales_config.xml; then
-            sed -i 's|</locale-config>|    <locale android:name="ar" />\n</locale-config>|' app/src/main/res/xml/locales_config.xml
-          fi
-          # 3) AndroidManifest.xml: add supportsRtl
-          if ! grep -q 'android:supportsRtl' app/src/main/AndroidManifest.xml; then
-            sed -i 's|android:name=".EtaApp"|android:name=".EtaApp"\n        android:supportsRtl="true"|' app/src/main/AndroidManifest.xml
-          fi
+          python3 - <<'PY'
+          import pathlib
+          def edit(p,fn):
+              p=pathlib.Path(p); s=p.read_text(encoding="utf-8"); o=fn(s)
+              if o!=s: p.write_text(o,encoding="utf-8"); print("[PATCHED]",p)
+          def gradle(s):
+              old='localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant")'
+              new='localeFilters += listOf("en", "b+zh+Hans", "b+zh+Hant", "ar")'
+              return s if '"ar"' in s.split("localeFilters",1)[-1][:200] else s.replace(old,new)
+          def locales(s):
+              return s if 'android:name="ar"' in s else s.replace("</locale-config>",'    <locale android:name="ar" />\n</locale-config>')
+          def manifest(s):
+              if "android:supportsRtl" in s: return s
+              return s.replace('android:name=".EtaApp"','android:name=".EtaApp"\n        android:supportsRtl="true"',1)
+          edit("app/build.gradle.kts",gradle)
+          edit("app/src/main/res/xml/locales_config.xml",locales)
+          edit("app/src/main/AndroidManifest.xml",manifest)
+          PY
 
       - name: Commit Arabic resources
         run: |
-          git config user.name "Eta Arabic Builder"
-          git config user.email "builder@localhost"
           git add -A
           if git diff --cached --quiet; then
-            echo "No changes to commit"
+            echo "No changes"
           else
             git commit -m "feat(i18n): full Arabic localization"
             git push origin main
           fi
 
-      - name: Setup JDK 25
-        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95
-        with:
-          distribution: temurin
-          java-version: "25"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
-        with:
-          cache-provider: basic
-
-      - name: Install Android SDK 37.2
-        run: sdkmanager --channel=3 "platforms;android-37.2"
+      - name: Setup build environment (JDK25 + Gradle + SDK 37.2)
+        uses: ./.github/actions/setup-build
 
       - name: Build debug APK
         run: ./gradlew --no-daemon --no-configuration-cache :app:assembleDebug
@@ -175,4 +178,3 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 30
-          Commit message:   Add Arabic build workflow
